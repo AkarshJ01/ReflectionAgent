@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
     "black>=25.11.0",
+    "grandalf>=0.8",
     "isort>=6.1.0",
     "langchain>=0.3.30",
     "langchain-ollama>=0.3.10",
