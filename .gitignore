@@ -205,3 +205,8 @@ __marimo__/
 
 node_modules/
 frontend/node_modules/
+# Local chat history (SQLite)
+data/
+
+# macOS
+.DS_Store
