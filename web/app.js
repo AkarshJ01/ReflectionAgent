@@ -1,6 +1,6 @@
 const $ = (id) => document.getElementById(id);
 const LIMIT = 280;
-const RING = 2 * Math.PI * 8;
+const RING = 2 * Math.PI * 9;
 const EMPTY_TEXT = "Your finished tweet will appear here.";
 
 const EXAMPLES = [
@@ -18,58 +18,412 @@ const state = {
   selected: null,      // selected draft index (1-based)
   scores: {},          // draft index -> critic score
   finalIndex: null,    // draft the agent handed back
+  outcome: null,       // the run's end event: { reason, final, score }
+  failed: false,       // the run ended in an error
+  aborted: false,      // the run was force-stopped
   runId: null,
   controller: null,
   running: false,
   finishing: false,
   chat: null,          // { id, title, runs } of the open chat, null for a new one
   runIndex: 0,         // which of the chat's runs is on screen
-  replaying: false,    // rebuilding a saved run (skip scroll animations)
+  replaying: false,    // rebuilding a saved run (no animation, no live effects)
 };
 
-const fmtScore = (n) => `${Number.isInteger(n) ? n : n.toFixed(1)}/10`;
+const fmtScore = (n) => `${Number(n).toFixed(1)}/10`;
 const pad = (n) => String(n).padStart(2, "0");
 const charCount = (text) => [...text].length;
-const escapeHtml = (s) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const clip = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+const targetLabel = () => (state.target === 10 ? "10/10" : `${state.target}+`);
+const narrow = () => window.matchMedia("(max-width: 1100px)").matches;
 
-/* ---------------- Composer controls ---------------- */
+/* ═════════════════ Living pixel matrix (background) ═════════════════
+   A low-res pixel skyline rendered to a tiny canvas and scaled up with crisp pixels.
+   Idle: windows slowly twinkle. Drafting: mint windows shimmer. Critiquing: crimson
+   windows pulse and a scan line sweeps. Validated: a mint wave crosses once and settles. */
+const matrix = (() => {
+  const canvas = $("matrix");
+  const ctx = canvas.getContext("2d");
+  const CELL = 6;
+  const MINT = [110, 242, 165];
+  const RED = [255, 46, 59];
+  const TEAL = [64, 150, 140];
+  const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  let cols = 0, rows = 0, img = null, base = null, windows = [];
+  let mode = "idle", sweepStart = 0, last = 0;
+  const sparks = new Map();
+  const t0 = performance.now();
 
+  // Seeded PRNG so the skyline keeps its shape across resizes.
+  function rng(seed) {
+    return () => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function build() {
+    cols = Math.ceil(window.innerWidth / CELL);
+    rows = Math.ceil(window.innerHeight / CELL);
+    canvas.width = cols;
+    canvas.height = rows;
+    canvas.style.width = `${cols * CELL}px`;
+    canvas.style.height = `${rows * CELL}px`;
+    img = ctx.createImageData(cols, rows);
+    base = new Uint8ClampedArray(cols * rows * 4);
+    windows = [];
+    sparks.clear();
+    const rand = rng(1337);
+
+    // Sky: near-black with faint per-column variance (reads as vertical slats).
+    for (let x = 0; x < cols; x++) {
+      const tone = rand() * 0.6;
+      for (let y = 0; y < rows; y++) {
+        const i = (y * cols + x) * 4;
+        const v = tone * 0.5 + rand() * 0.22;
+        base[i] = 7 + v * 6; base[i + 1] = 14 + v * 14; base[i + 2] = 17 + v * 14; base[i + 3] = 255;
+      }
+    }
+    // Skyline: blocks of varying width and height rising from the bottom, with window grids.
+    let x = 0;
+    while (x < cols) {
+      const w = 3 + Math.floor(rand() * 9);
+      const h = Math.floor(rows * (0.16 + rand() * 0.52));
+      const tone = 0.3 + rand() * 0.7;
+      const top = rows - h;
+      for (let bx = x; bx < Math.min(cols, x + w); bx++) {
+        for (let y = top; y < rows; y++) {
+          const i = (y * cols + bx) * 4;
+          const v = tone * (0.5 + rand() * 0.22);
+          base[i] = 9 + v * 15; base[i + 1] = 24 + v * 40; base[i + 2] = 27 + v * 38;
+          const isWindow = (bx - x) % 2 === 1 && (y - top) % 3 !== 0 && bx < x + w - 1;
+          if (isWindow && rand() < 0.5) {
+            const lit = rand();
+            base[i] = 16 + lit * 30; base[i + 1] = 46 + lit * 74; base[i + 2] = 48 + lit * 62;
+            windows.push(y * cols + bx);
+          }
+        }
+      }
+      x += w + (rand() < 0.3 ? 1 : 0);
+    }
+    paint(performance.now(), true);
+  }
+
+  function blend(d, idx, color, k) {
+    const i = idx * 4;
+    d[i] += (color[0] - d[i]) * k;
+    d[i + 1] += (color[1] - d[i + 1]) * k;
+    d[i + 2] += (color[2] - d[i + 2]) * k;
+  }
+
+  function spawn(rate, color, minLife, maxLife, amp = 1) {
+    if (!windows.length) return;
+    let n = Math.floor(rate) + (Math.random() < rate % 1 ? 1 : 0);
+    while (n-- > 0) {
+      const idx = windows[(Math.random() * windows.length) | 0];
+      sparks.set(idx, { life: 0, max: minLife + Math.random() * (maxLife - minLife), color, amp: amp * (0.75 + Math.random() * 0.25) });
+    }
+  }
+
+  function paint(now, still = false) {
+    if (!img) return;
+    const d = img.data;
+    d.set(base);
+    if (!still) {
+      if (mode === "draft") spawn(5, MINT, 14, 36);
+      else if (mode === "critique") spawn(2.2, RED, 20, 44);
+      else spawn(0.35, TEAL, 30, 80, 0.7);
+    }
+    for (const [idx, s] of sparks) {
+      if (!still) s.life += 1;
+      if (s.life >= s.max) { sparks.delete(idx); continue; }
+      blend(d, idx, s.color, Math.sin((Math.PI * s.life) / s.max) * s.amp);
+    }
+    const t = (now - t0) / 1000;
+    if (mode === "critique" && !still) {
+      // Crimson scan line climbing the skyline.
+      const y = rows - ((t * rows * 0.32) % rows);
+      for (let dy = -2; dy <= 2; dy++) {
+        const row = Math.round(y) + dy;
+        if (row < 0 || row >= rows) continue;
+        const k = (1 - Math.abs(dy) / 3) * 0.32;
+        for (let cx = 0; cx < cols; cx++) blend(d, row * cols + cx, RED, k);
+      }
+    }
+    if (sweepStart) {
+      const p = (now - sweepStart) / 1700;
+      if (p >= 1) sweepStart = 0;
+      else {
+        const front = p * (cols + 60) - 30;
+        const from = Math.max(0, Math.floor(front - 22));
+        const to = Math.min(cols - 1, Math.ceil(front + 22));
+        for (let cx = from; cx <= to; cx++) {
+          const k = (1 - Math.abs(cx - front) / 22) * 0.75;
+          if (k <= 0) continue;
+          for (let y = 0; y < rows; y++) {
+            const i = (y * cols + cx) * 4;
+            const lum = (base[i + 1] - 14) / 110;
+            blend(d, y * cols + cx, MINT, k * (0.25 + Math.max(0, lum)));
+          }
+        }
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+  }
+
+  function loop(now) {
+    requestAnimationFrame(loop);
+    if (document.hidden) return;
+    const fps = mode !== "idle" || sweepStart ? 24 : 6;
+    if (now - last < 1000 / fps) return;
+    last = now;
+    paint(now);
+  }
+
+  let resizeTimer = 0;
+  window.addEventListener("resize", () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(build, 160);
+  });
+  build();
+  if (!reduce) requestAnimationFrame(loop);
+
+  return {
+    setMode(next) { mode = next; },
+    sweep() {
+      if (reduce) return;
+      sweepStart = performance.now();
+      spawn(70, MINT, 30, 90, 0.9); // after-glow that settles
+    },
+  };
+})();
+
+function setAgentMode(mode) {
+  document.body.dataset.agent = mode;
+  matrix.setMode(mode);
+  const cs = $("console-state");
+  cs.className = `console-state${mode === "draft" ? " live" : mode === "critique" ? " live critique" : ""}`;
+  cs.querySelector("span").textContent = mode === "draft" ? "DRAFTING" : mode === "critique" ? "VALIDATING" : state.running ? "LIVE" : "IDLE";
+}
+
+/* ═════════════════ Console log ═════════════════ */
+const K = {
+  com: (s) => `<span class="k-com">${escapeHtml(s)}</span>`,
+  fn: (s) => `<span class="k-fn">${escapeHtml(s)}</span>`,
+  kw: (s) => `<span class="k-kw">${escapeHtml(s)}</span>`,
+  key: (s) => `<span class="k-key">${escapeHtml(s)}</span>`,
+  str: (s) => `<span class="k-str">"${escapeHtml(s)}"</span>`,
+  num: (n) => `<span class="k-num">${escapeHtml(n)}</span>`,
+  p: (s) => `<span class="k-p">${escapeHtml(s)}</span>`,
+};
+
+const log = {
+  n: 0,
+  streamLi: null,
+  tok: 0,
+  get el() { return $("log"); },
+
+  reset(mode = "run") {
+    this.el.innerHTML = "";
+    this.el.classList.toggle("standby", mode === "standby");
+    this.mode = mode;
+    this.n = 0;
+    this.streamLi = null;
+  },
+
+  line(code = "", cls = "") {
+    const el = this.el;
+    const stick = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+    const li = document.createElement("li");
+    li.className = cls;
+    li.innerHTML = `<span class="ln">${String(++this.n).padStart(4, "0")}</span><span class="code">${code}</span>`;
+    el.querySelector(".cursor")?.classList.remove("cursor");
+    li.classList.add("cursor");
+    el.append(li);
+    if (stick) el.scrollTop = el.scrollHeight;
+    return li;
+  },
+
+  blank() { this.line(""); },
+
+  // Idle screen: the agent loop itself, as pseudo-code that tracks the current settings.
+  standby() {
+    this.reset("standby");
+    const cmp = state.target === 10 ? "==" : ">=";
+    this.line(K.com("// REFLECTION_AGENT"), "mint");
+    this.line(`${K.fn("hello")}${K.p("(")}${K.key("you")}${K.p(") {")}`);
+    this.line(`  ${K.kw("await")} ${K.key("prompt")}${K.p(";")}`);
+    this.line(K.p("}"));
+    this.blank();
+    this.line(K.com("// VALIDATING"), "red");
+    this.line(`${K.fn("validate")}${K.p("(")}${K.key("draft")}${K.p(") {")}`, "red");
+    this.line(`  ${K.kw("while")} ${K.p("(")}${K.key("round")} ${K.p("<=")} ${K.num(state.maxRounds)}${K.p(") {")}`, "red");
+    this.line(`    ${K.key("score")} ${K.p("=")} ${K.fn("critique")}${K.p("(")}${K.key("draft")}${K.p(");")}`, "red");
+    this.line(`    ${K.kw("if")} ${K.p("(")}${K.key("score")} ${K.p(cmp)} ${K.num(state.target)}${K.p(") {")}`, "red");
+    this.line(`      ${K.kw("return")} ${K.key("draft")}${K.p(";")}`, "mint");
+    this.line(`    ${K.p("}")}`, "red");
+    this.line(`    ${K.key("draft")} ${K.p("=")} ${K.fn("revise")}${K.p("(")}${K.key("draft")}${K.p(");")}`, "red");
+    this.line(`  ${K.p("}")}`, "red");
+    this.line(`  ${K.kw("return")} ${K.fn("best")}${K.p("(")}${K.key("drafts")}${K.p(");")}`);
+    this.line(K.p("}"));
+  },
+
+  init(s, prompt, restoredAt, runLabel) {
+    const when = restoredAt ? new Date(restoredAt * 1000) : new Date();
+    const time = when.toLocaleTimeString([], { hour12: false });
+    this.line(K.com(`// ${restoredAt ? `RESTORED${runLabel ? ` · ${runLabel}` : ""}` : "SESSION_INIT"} · ${time}`), "mint");
+    this.line(`${K.fn("init_agent")}${K.p("(")}${K.str(s.model)}${K.p(");")}`);
+    this.line(`${K.key("target_score")} ${K.p("=")} ${K.num(Number(s.target_score).toFixed(1))}${K.p(";")}`);
+    this.line(`${K.key("max_rounds")} ${K.p("=")} ${K.num(s.max_rounds)}${K.p(";")}`);
+    this.line(`${K.key("temperature")} ${K.p("=")} ${K.num(Number(s.temperature).toFixed(1))}${K.p(";")}`);
+    this.line(`${K.key("prompt")} ${K.p("=")} ${K.str(clip(prompt.replace(/\s+/g, " "), 64))}${K.p(";")}`);
+  },
+
+  draftStart(i, mode) {
+    this.blank();
+    const tag = mode === "new_angle" ? " · new angle" : mode === "refine" ? " · refine" : "";
+    this.line(K.com(`// DRAFT_${pad(i)}${tag}`), "mint");
+    const src = i === 1 ? "prompt" : `critique_${pad(i - 1)}`;
+    this.line(`${K.fn(mode === "new_angle" ? "explore" : "generate")}${K.p("(")}${K.key(src)}${K.p(") {")}`);
+    this.tok = 0;
+    this.streamLi = state.replaying ? null : this.line(this.streamCode());
+  },
+
+  critiqueStart(i) {
+    this.blank();
+    this.line(K.com(`// VALIDATING draft_${pad(i)}`), "red");
+    this.line(`${K.fn("critique")}${K.p("(")}${K.key(`draft_${pad(i)}`)}${K.p(") {")}`, "red");
+    this.tok = 0;
+    this.streamLi = state.replaying ? null : this.line(this.streamCode(), "red");
+  },
+
+  streamCode() { return `  ${K.key("stream")}${K.p(":")} ${K.num(this.tok)} ${K.key("tok")}`; },
+
+  tick() {
+    if (!this.streamLi) return;
+    this.tok += 1;
+    this.streamLi.querySelector(".code").innerHTML = this.streamCode();
+  },
+
+  draftDone(i, content) {
+    this.streamLi = null;
+    const n = charCount(content);
+    const over = n > LIMIT;
+    this.line(`  ${K.key("chars")}${K.p(":")} ${K.num(n)}${K.p("/")}${K.num(LIMIT)}${K.p(";")}`, over ? "red" : "");
+    this.line(`  ${K.key("status")}${K.p(":")} ${K.str(over ? "over_limit" : "submitted")}${K.p(";")}`);
+    this.line(K.p("}"));
+  },
+
+  critiqueDone(i, ev) {
+    this.streamLi = null;
+    if (ev.stopped) {
+      this.line(`  ${K.key("status")}${K.p(":")} ${K.str("cut_short")}${K.p(";")}`, "red");
+      this.line(K.p("}"), "red");
+      return;
+    }
+    if (ev.repeat_of) this.line(`  ${K.fn("repeat_of")}${K.p("(")}${K.key(`draft_${pad(ev.repeat_of)}`)}${K.p(");")}  ${K.com("// grade carried")}`, "red");
+    const dims = Object.entries(ev.rubric || {});
+    for (let k = 0; k < dims.length; k += 2) {
+      const pair = dims.slice(k, k + 2).map(([name, d]) => `${K.key(name.toLowerCase())}${K.p(":")} ${K.num(d.score)}`);
+      this.line(`  ${pair.join(K.p(", "))}${K.p(k + 2 >= dims.length ? ";" : ",")}`, "red");
+    }
+    for (const c of ev.caps || []) {
+      const name = c.reason.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
+      this.line(`  ${K.fn("cap")}${K.p("(")}${K.str(name)}${K.p(", ")}${K.num(c.cap)}${K.p(");")}`, "red");
+    }
+    const pass = ev.score != null && ev.score >= state.target;
+    const score = ev.score != null ? K.num(Number(ev.score).toFixed(1)) : K.str("n/a");
+    this.line(`  ${K.key("score")} ${K.p("=")} ${score}${K.p(";")}`, pass ? "mint" : "red");
+    this.line(`  ${K.key("flag")}${K.p(":")} ${K.str(pass ? "passed" : "below_threshold")}${K.p(";")}`, pass ? "mint" : "red");
+    this.line(K.p("}"), "red");
+    if (!pass && ev.next_mode) this.line(`${K.key("next")} ${K.p("=")} ${K.str(ev.next_mode)}${K.p(";")}`);
+  },
+
+  end(ev) {
+    this.blank();
+    const score = ev.score != null ? `  ${K.com(`// ${fmtScore(ev.score)}`)}` : "";
+    const ret = (expr) => `${K.kw("return")} ${expr}${K.p(";")}${score}`;
+    if (ev.reason === "passed") {
+      this.line(K.com("// VALIDATED"), "mint");
+      this.line(ret(K.key(`draft_${pad(ev.final)}`)), "mint");
+    } else if (ev.reason === "max_rounds") {
+      this.line(K.com("// ROUND_CAP reached"), "red");
+      this.line(ret(`${K.fn("best")}${K.p("(")}${K.key(`draft_${pad(ev.final)}`)}${K.p(")")}`));
+    } else {
+      this.line(K.com("// HALTED by operator"), "red");
+      this.line(ret(K.key(`draft_${pad(ev.final)}`)));
+    }
+  },
+
+  note(text, cls = "red") { this.line(K.com(text), cls); },
+  error(msg) { this.line(`${K.fn("error")}${K.p("(")}${K.str(clip(msg, 90))}${K.p(");")}`, "red"); },
+};
+
+/* ═════════════════ Status badge ═════════════════ */
+function setBadge(kind, text) {
+  const el = $("status-badge");
+  el.className = `badge b-${kind}`;
+  el.textContent = text;
+}
+
+function renderOutcomeBadge() {
+  const o = state.outcome;
+  const n = state.drafts.length;
+  if (o) {
+    const s = o.score != null ? fmtScore(o.score) : null;
+    if (o.reason === "passed") return setBadge("pass", `Score ${s} · validated`);
+    if (o.reason === "max_rounds") return setBadge("cap", `Round cap · best draft${s ? ` ${s}` : ""}`);
+    return setBadge("halt", `Halted · draft_${pad(o.final)}${s ? ` · ${s}` : ""}`);
+  }
+  if (!n) return setBadge(state.failed ? "error" : state.aborted ? "halt" : "idle", state.failed ? "Error" : state.aborted ? "Aborted" : "Standby // awaiting payload");
+  setBadge(state.failed ? "error" : "halt", `${state.failed ? "Error" : "Halted"} · showing draft_${pad(state.selected ?? n)}`);
+}
+
+/* ═════════════════ Composer controls ═════════════════ */
 function initExamples() {
   for (const [label, text] of EXAMPLES) {
     const b = document.createElement("button");
     b.type = "button";
     b.className = "chip";
     b.textContent = label;
-    b.onclick = () => { $("prompt").value = text; $("prompt").focus(); };
+    b.onclick = () => {
+      $("prompt").value = text;
+      onPromptInput();
+      $("prompt").focus();
+    };
     $("examples").append(b);
   }
 }
 
-function initSegmented(id, key, render) {
+function onPromptInput() {
+  const p = $("prompt");
+  $("prompt-count").textContent = `${charCount(p.value)} / 4000`;
+  // Grow with the text instead of showing a resize grip.
+  p.style.height = "auto";
+  p.style.height = `${Math.min(p.scrollHeight, 320)}px`;
+  renderButton();
+}
+
+function initSegmented(id, key) {
   $(id).addEventListener("click", (e) => {
-    const v = e.target.dataset?.v;
+    const v = e.target.closest("button")?.dataset.v;
     if (v === undefined || state.running) return;
     state[key] = Number(v);
     localStorage.setItem(key, v);
-    render();
+    renderLoopControls();
   });
 }
 
 function renderLoopControls() {
   for (const b of $("target").children) b.setAttribute("aria-checked", String(Number(b.dataset.v) === state.target));
   for (const b of $("rounds").children) b.setAttribute("aria-checked", String(Number(b.dataset.v) === state.maxRounds));
-  const t = state.target === 10 ? "10/10" : `${state.target}+/10`;
-  $("target-hint").textContent = t;
-  $("rounds-hint").textContent = `up to ${state.maxRounds} drafts`;
-  $("pipeline-note").innerHTML =
-    `The critic scores every draft. The loop stops once a draft scores <span class="mono">${t}</span>, ` +
-    `or after <span class="mono">${state.maxRounds}</span> rounds (then the best draft wins). You can finish early at any time.`;
-}
-
-function initLoopControls() {
-  initSegmented("target", "target", renderLoopControls);
-  initSegmented("rounds", "maxRounds", renderLoopControls);
-  renderLoopControls();
+  const t = targetLabel();
+  $("loop-hint").innerHTML = `Stops at <b>${t}${state.target === 10 ? "" : "/10"}</b> or after <b>${state.maxRounds}</b> rounds.`;
+  $("schematic-loop").textContent = `LOOP UNTIL SCORE ${state.target === 10 ? "= 10" : `≥ ${state.target}`} · MAX ${state.maxRounds} ROUNDS`;
+  if (log.mode === "standby") log.standby();
 }
 
 function renderTemperature() {
@@ -78,15 +432,20 @@ function renderTemperature() {
   t.style.setProperty("--p", `${(t.value / t.max) * 100}%`);
 }
 
-function initTemperature() {
+function initControls() {
+  initExamples();
+  initSegmented("target", "target");
+  initSegmented("rounds", "maxRounds");
+  renderLoopControls();
   const t = $("temperature");
   t.value = localStorage.getItem("temperature") ?? "0.7";
   t.oninput = () => { localStorage.setItem("temperature", t.value); renderTemperature(); };
   renderTemperature();
+  $("prompt").addEventListener("input", onPromptInput);
+  onPromptInput();
 }
 
-/* ---------------- Model picker ---------------- */
-
+/* ═════════════════ Model picker ═════════════════ */
 function splitModelName(name) {
   const i = name.lastIndexOf("/");
   return i === -1 ? { org: null, short: name } : { org: name.slice(0, i), short: name.slice(i + 1) };
@@ -104,10 +463,9 @@ const picker = {
       const li = document.createElement("li");
       li.className = "picker-option";
       li.setAttribute("role", "option");
-      li.id = `opt-${i}`;
       li.setAttribute("aria-selected", String(m.name === state.model));
       li.innerHTML = `
-        <svg class="check" viewBox="0 0 16 16" width="14" height="14"><path d="M3.5 8.5l3 3 6-7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <svg class="check" viewBox="0 0 16 16" width="12" height="12"><path d="M3 8.5l3 3 7-7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="square"/></svg>
         <span style="min-width:0"><span class="opt-name">${escapeHtml(short)}</span>${org ? `<span class="opt-org">${escapeHtml(org)}</span>` : ""}</span>
         <span class="opt-size">${escapeHtml(m.size || "")}</span>`;
       li.onmousemove = () => this.setActive(i);
@@ -157,7 +515,7 @@ const picker = {
       if (e.key === "ArrowDown") { e.preventDefault(); this.setActive((this.active + 1) % n); }
       else if (e.key === "ArrowUp") { e.preventDefault(); this.setActive((this.active - 1 + n) % n); }
       else if (e.key === "Enter" || e.key === " ") { e.preventDefault(); this.choose(this.active); }
-      else if (e.key === "Escape" || e.key === "Tab") { this.toggle(false); $("picker-trigger").focus(); }
+      else if (e.key === "Escape" || e.key === "Tab") { e.stopPropagation(); this.toggle(false); $("picker-trigger").focus(); }
     });
     document.addEventListener("mousedown", (e) => {
       if (this.open && !$("picker").contains(e.target)) this.toggle(false);
@@ -167,27 +525,25 @@ const picker = {
 
 async function loadModels() {
   const status = $("ollama-status");
-  const setStatus = (cls, text) => { status.className = `status ${cls}`; status.querySelector("span").textContent = text; };
+  const setStatus = (cls, text) => { status.className = `link-status ${cls}`; status.querySelector("span").textContent = text; };
   try {
     const res = await fetch("/api/models");
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || res.statusText);
     if (!data.models.length) throw new Error("No models installed. Run `ollama pull <model>` and reload.");
-
     state.models = data.models;
     const saved = localStorage.getItem("model");
     picker.setValue(data.models.some((m) => m.name === saved) ? saved : data.default);
     $("picker-trigger").disabled = false;
-    setStatus("ok", `Ollama · ${data.models.length} model${data.models.length > 1 ? "s" : ""}`);
+    setStatus("ok", `OLLAMA // ${data.models.length} MODEL${data.models.length > 1 ? "S" : ""}`);
   } catch (err) {
-    $("picker-value").textContent = "No models";
-    setStatus("bad", "Ollama offline");
+    $("picker-value").textContent = "no models";
+    setStatus("bad", "OLLAMA // OFFLINE");
     showError(err.message);
   }
 }
 
-/* ---------------- Tweet preview ---------------- */
-
+/* ═════════════════ Tweet preview ═════════════════ */
 function setPreview(text, { streaming = false } = {}) {
   const el = $("tweet-text");
   const empty = !text && !streaming;
@@ -199,11 +555,12 @@ function setPreview(text, { streaming = false } = {}) {
   const ready = Boolean(text) && !streaming;
   $("copy").disabled = !ready;
   $("edit").disabled = !ready;
-  $("post").classList.toggle("disabled", !ready);
-  $("post").setAttribute("aria-disabled", String(!ready));
-  $("post").tabIndex = ready ? 0 : -1;
-  if (ready) $("post").href = `https://x.com/intent/post?text=${encodeURIComponent(text)}`;
-  else $("post").removeAttribute("href");
+  const post = $("post");
+  post.classList.toggle("disabled", !ready);
+  post.setAttribute("aria-disabled", String(!ready));
+  post.tabIndex = ready ? 0 : -1;
+  if (ready) post.href = `https://x.com/intent/post?text=${encodeURIComponent(text)}`;
+  else post.removeAttribute("href");
 }
 
 function updateCounter(text) {
@@ -218,12 +575,10 @@ function selectDraft(index) {
   if (state.running || !state.drafts[index - 1]) return;
   stopEditing();
   state.selected = index;
-  const isFinal = index === state.finalIndex;
-  const score = state.scores[index];
   setPreview(state.drafts[index - 1]);
-  $("result-label").textContent = isFinal ? "Final tweet" : "Selected draft";
-  $("result-source").hidden = false;
-  $("result-source").textContent = [`draft ${pad(index)}`, score != null && fmtScore(score), isFinal && "final"].filter(Boolean).join(" · ");
+  const score = state.scores[index];
+  if (index === state.finalIndex || (state.finalIndex == null && index === state.drafts.length)) renderOutcomeBadge();
+  else setBadge("select", `draft_${pad(index)} selected${score != null ? ` · ${fmtScore(score)}` : ""}`);
   document.querySelectorAll(".step.draft").forEach((li) => {
     const on = Number(li.dataset.index) === index;
     li.classList.toggle("selected", on);
@@ -245,8 +600,7 @@ $("edit").onclick = () => {
   if (el.contentEditable === "true") return stopEditing();
   el.contentEditable = "true";
   $("edit").textContent = "Done";
-  $("result-source").hidden = false;
-  $("result-source").textContent = "edited";
+  setBadge("select", `Edited · draft_${pad(state.selected ?? state.drafts.length)}`);
   el.focus();
   document.getSelection().selectAllChildren(el);
   document.getSelection().collapseToEnd();
@@ -264,14 +618,13 @@ $("copy").onclick = async () => {
   setTimeout(() => ($("copy").textContent = "Copy"), 1400);
 };
 
-/* ---------------- Reflection trace ---------------- */
-
+/* ═════════════════ Reflection trace ═════════════════ */
 const DIM_RE = /^[\s*\-•#]*\**\s*(hook|specificity|logic|voice)\s*\**\s*:?\s*\**\s*(\d+(?:\.\d+)?)\s*\/\s*10\s*\**\s*[—–\-:]*\s*(.*)$/i;
 const FLAG_RE = /^[\s*\-•#]*\**\s*(vague filler|logic slip)\s*\**\s*:?\s*\**\s*(yes|no)\b\s*\**\s*[—–\-:]*\s*(.*)$/i;
 
-// Critiques come back as a rubric (one line per dimension, two yes/no flags) and then
-// light-markdown fixes. Render the rubric as a scorecard and the rest as bullets.
-// `caps` are the caps the server actually applied; while streaming we show raised flags instead.
+// Critiques arrive as a rubric (one line per dimension, two yes/no flags) followed by
+// light-markdown fixes. The rubric renders as a scorecard; `caps` are the caps the server
+// actually applied (while streaming, raised flags are shown instead).
 function renderCritique(text, caps) {
   const inline = (s) => escapeHtml(s).replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
   const dims = [];
@@ -302,16 +655,16 @@ function renderCritique(text, caps) {
   const tone = (n) => (n >= 9 ? "hi" : n <= 6 ? "lo" : "");
   const card = dims.length
     ? `<div class="rubric">${dims.map((d) => `
-        <span class="r-name">${escapeHtml(d.name[0].toUpperCase() + d.name.slice(1).toLowerCase())}</span>
-        <span class="r-score mono ${tone(d.score)}">${d.score}</span>
+        <span class="r-name">${escapeHtml(d.name)}</span>
+        <span class="r-score ${tone(d.score)}">${d.score}</span>
         <span class="r-why">${inline(d.reason)}</span>`).join("")}</div>`
     : "";
   const shown = caps ?? flags.map((f) => ({ cap: null, reason: f.reason, detail: f.detail }));
   const capHtml = shown.length
-    ? `<div class="caps">${shown.map((c) => `<span class="cap">${c.cap != null ? `capped at <span class="mono">${c.cap}</span> · ` : ""}${escapeHtml(c.reason.toLowerCase())}${c.detail ? `: ${escapeHtml(c.detail)}` : ""}</span>`).join("")}</div>`
+    ? `<div class="caps">${shown.map((c) => `<span class="cap"><b>■ ${c.cap != null ? `Capped ${Number(c.cap).toFixed(1)} · ` : ""}${escapeHtml(c.reason)}</b>${c.detail ? `<span>${escapeHtml(c.detail)}</span>` : ""}</span>`).join("")}</div>`
     : "";
-  const fixes = out.length ? `<div class="fixes-label">Fixes</div>${out.join("")}` : "";
-  return card + capHtml + (dims.length ? fixes : out.join(""));
+  const fixes = out.length ? `${dims.length ? '<div class="fixes-label">FIXES</div>' : ""}${out.join("")}` : "";
+  return card + capHtml + fixes;
 }
 
 function addStep(node, index, mode) {
@@ -323,23 +676,34 @@ function addStep(node, index, mode) {
   li.className = `step ${kind} running`;
   li.dataset.index = index;
   if (mode) li.dataset.mode = mode;
-  li.innerHTML = `
-    <div class="marker"><i></i></div>
-    <div class="card">
-      <div class="card-head">
-        <span class="badge">${kind === "draft" ? "D" : "C"}${pad(index)}</span>
-        <span class="kind">${kind === "draft" ? `Draft ${index}` : `Critique ${index}`}</span>
-        ${kind === "draft" && mode && mode !== "first" ? `<span class="mode ${mode}">${mode === "new_angle" ? "new angle" : "refine"}</span>` : ""}
-        <span class="final-tag" hidden>Final</span>
-        <span class="score" hidden></span>
-        <span class="delta" hidden></span>
-        <span class="spacer"></span>
-        <span class="live">${kind === "draft" ? "writing" : "reviewing"}</span>
-        <span class="chars" hidden></span>
-        ${kind === "draft" ? '<button type="button" class="use" hidden>Use this draft</button>' : ""}
-      </div>
-      <div class="card-body"></div>
-    </div>`;
+  const modeTag = kind === "draft" && mode && mode !== "first"
+    ? `<span class="h-mode ${mode}">${mode === "new_angle" ? "New angle" : "Refine"}</span>` : "";
+  li.innerHTML = kind === "draft"
+    ? `<div class="marker"><i></i></div>
+       <div class="card">
+         <div class="card-head">
+           <span class="h-id">Draft_${pad(index)}</span><span class="h-sep">·</span><span class="h-chars">0/${LIMIT} chars</span>
+           ${modeTag}
+           <span class="chip-score" hidden></span>
+           <span class="delta" hidden></span>
+           <span class="tag-final" hidden>Final</span>
+           <span class="spacer"></span>
+           <span class="h-live">Writing</span>
+           <button type="button" class="use" hidden>Use this draft</button>
+         </div>
+         <div class="card-body"></div>
+       </div>`
+    : `<div class="marker"><i></i></div>
+       <div class="card">
+         <div class="card-head">
+           <span class="tag-red">Critique_${pad(index)}</span>
+           <span class="chip-score tag" hidden></span>
+           <span class="h-note" hidden></span>
+           <span class="spacer"></span>
+           <span class="h-live red">Reviewing</span>
+         </div>
+         <div class="card-body"></div>
+       </div>`;
   li.querySelector(".use")?.addEventListener("click", () => selectDraft(index));
   $("timeline").append(li);
   if (!state.replaying) li.scrollIntoView({ block: "nearest", behavior: "smooth" });
@@ -350,52 +714,59 @@ const stepEl = (node, index) => document.querySelector(`.step.${node === "genera
 
 function setStepText(li, node, text) {
   const body = li.querySelector(".card-body");
-  if (node === "generate") body.textContent = text;
-  else body.innerHTML = renderCritique(text, li._caps);
   li.dataset.raw = text;
+  if (node === "generate") {
+    body.textContent = text.trimStart();
+    const n = charCount(text.trim());
+    const chars = li.querySelector(".h-chars");
+    chars.textContent = `${n}/${LIMIT} chars`;
+    chars.classList.toggle("over", n > LIMIT);
+  } else {
+    body.innerHTML = renderCritique(text, li._caps);
+  }
 }
 
 function finishStep(node, index, content) {
   const li = stepEl(node, index) || addStep(node, index);
   li.classList.remove("running");
   li.classList.add("done");
-  li.querySelector(".live").remove();
+  li.querySelector(".h-live")?.remove();
   setStepText(li, node, content);
   if (node === "generate") {
-    const n = charCount(content);
-    const chars = li.querySelector(".chars");
-    chars.textContent = `${n}/${LIMIT}`;
-    chars.classList.toggle("over", n > LIMIT);
-    chars.hidden = false;
     li.querySelector(".use").hidden = false;
     state.drafts[index - 1] = content;
   }
 }
 
-function showScore(li, score) {
-  const chip = li?.querySelector(".score");
+function showScore(chip, score, prefix = "") {
   if (!chip || score == null) return;
-  chip.textContent = fmtScore(score);
+  chip.textContent = `${prefix}${fmtScore(score)}`;
   chip.classList.toggle("pass", score >= state.target);
-  chip.classList.toggle("low", score < state.target - 2);
+  chip.classList.toggle("fail", score < state.target);
   chip.hidden = false;
 }
 
 function finishCritique(index, ev) {
   const li = stepEl("reflect", index);
+  if (!li) return;
+  const note = li.querySelector(".h-note");
   if (ev.stopped) {
-    li.querySelector(".spacer").insertAdjacentHTML("afterend", '<span class="stopped-note">cut short</span>');
+    li.dataset.stopped = "1";
+    note.textContent = "Cut short";
+    note.classList.add("warn");
+    note.hidden = false;
     return;
   }
   state.scores[index] = ev.score;
   li.dataset.score = ev.score ?? "";
   li._caps = ev.caps ?? [];
   setStepText(li, "reflect", li.dataset.raw || "");
-  showScore(li, ev.score);
+  showScore(li.querySelector(".chip-score"), ev.score, "Score ");
   const draft = stepEl("generate", index);
-  showScore(draft, ev.score);
+  showScore(draft?.querySelector(".chip-score"), ev.score);
   if (ev.repeat_of) {
-    li.querySelector(".spacer").insertAdjacentHTML("afterend", `<span class="repeat-note">repeat of D${pad(ev.repeat_of)}</span>`);
+    note.textContent = `Repeat of draft_${pad(ev.repeat_of)}`;
+    note.hidden = false;
   }
   // Score change vs the previous draft, so you can see whether a revision actually helped.
   const prev = state.scores[index - 1];
@@ -415,7 +786,7 @@ function traceText() {
   const lines = [
     "REFLECTION AGENT TRACE",
     `Prompt: ${$("prompt").value.trim()}`,
-    `Model: ${state.model} · stop at ${state.target === 10 ? "10" : state.target + "+"}/10 · max ${state.maxRounds} rounds · creativity ${Number($("temperature").value).toFixed(1)}`,
+    `Model: ${state.model} · stop at ${targetLabel()}${state.target === 10 ? "" : "/10"} · max ${state.maxRounds} rounds · creativity ${Number($("temperature").value).toFixed(1)}`,
     "",
   ];
   for (const li of $("timeline").children) {
@@ -426,14 +797,14 @@ function traceText() {
       const bits = [MODE[li.dataset.mode], `${charCount(raw)}/${LIMIT} chars`, score != null && `scored ${fmtScore(score)}`, i === state.finalIndex && "FINAL"];
       lines.push(`=== Draft ${i} (${bits.filter(Boolean).join(", ")}) ===`, raw, "");
     } else {
-      const note = li.querySelector(".stopped-note") ? " (cut short)" : "";
+      const note = li.dataset.stopped ? " (cut short)" : "";
       const score = li.dataset.score ? `, overall ${fmtScore(Number(li.dataset.score))}` : "";
       lines.push(`--- Critique ${i}${score}${note} ---`, raw);
       for (const c of li._caps ?? []) lines.push(`[capped at ${c.cap}: ${c.reason}${c.detail ? ` — ${c.detail}` : ""}]`);
       lines.push("");
     }
   }
-  if (!$("summary").hidden) lines.push(`Outcome: ${$("summary").textContent.trim()}`);
+  if (!$("summary").hidden) lines.push(`Outcome: ${$("summary").querySelector(".summary-text")?.textContent.trim() ?? ""}`);
   return lines.join("\n");
 }
 
@@ -443,8 +814,7 @@ $("copy-trace").onclick = async () => {
   setTimeout(() => ($("copy-trace").textContent = "Copy trace"), 1400);
 };
 
-/* ---------------- Run ---------------- */
-
+/* ═════════════════ Run ═════════════════ */
 function showError(msg) {
   $("error").textContent = msg;
   $("error").hidden = !msg;
@@ -454,18 +824,22 @@ function setRunning(running) {
   state.running = running;
   if (!running) state.finishing = false;
   renderButton();
-  $("prompt").disabled = running;
-  $("chats").classList.toggle("locked", running);
+  for (const el of [$("prompt"), $("temperature"), $("new-chat")]) el.disabled = running;
+  document.querySelectorAll("#rounds button, #target button, #examples button").forEach((b) => (b.disabled = running));
   $("picker-trigger").disabled = running || !state.models.length;
-  document.querySelectorAll("#rounds button, #target button").forEach((b) => (b.disabled = running));
+  $("rail").classList.toggle("locked", running);
+  $("log").classList.toggle("live", running);
+  renderPager(running);
 }
 
 function renderButton() {
   const btn = $("generate");
-  btn.classList.toggle("stop", state.running);
+  btn.classList.toggle("abort", state.running);
   btn.classList.toggle("finishing", state.finishing);
-  $("generate-label").textContent = !state.running ? "Generate tweet" : state.finishing ? "Finishing… click to cancel" : "Finish now";
+  $("generate-label").textContent = !state.running ? "Generate tweet" : state.finishing ? "Finishing… click to force stop" : "Abort run";
   $("generate-kbd").textContent = !state.running ? "⌘↵" : state.finishing ? "" : "esc";
+  btn.disabled = !state.running && !$("prompt").value.trim();
+  btn.title = !state.running ? "" : state.finishing ? "Stop immediately" : "Stop after the current step and keep the best draft";
 }
 
 // Graceful stop: the draft being written completes, a running critique is cut short.
@@ -475,6 +849,7 @@ async function finishNow() {
   if (state.finishing || !state.runId) return state.controller?.abort();
   state.finishing = true;
   renderButton();
+  log.note("// ABORT_REQUESTED → finishing current step");
   try {
     const res = await fetch(`/api/runs/${state.runId}/finish`, { method: "POST" });
     if (!res.ok) throw new Error();
@@ -485,29 +860,59 @@ async function finishNow() {
 
 function showSummary(ev) {
   const el = $("summary");
-  const n = ev.final;
-  const s = ev.score != null ? ` (<span class="mono">${fmtScore(ev.score)}</span>)` : "";
-  const target = state.target === 10 ? "10/10" : `${state.target}+`;
-  const text = {
-    passed: `Draft <span class="mono">${n}</span> scored <span class="mono">${fmtScore(ev.score)}</span>, which clears the <span class="mono">${target}</span> bar. The loop stopped there.`,
-    max_rounds: `Hit the <span class="mono">${state.maxRounds}</span>-round cap without clearing <span class="mono">${target}</span>. Using the best draft: draft <span class="mono">${n}</span>${s}.`,
-    user: `You finished the loop early. Using draft <span class="mono">${n}</span>${s}, the latest complete draft.`,
+  const n = pad(ev.final);
+  const s = ev.score != null ? fmtScore(ev.score) : null;
+  const t = targetLabel();
+  const [kind, label, text] = {
+    passed: ["pass", "Validated", `draft_<b>${n}</b> scored <b>${s}</b> and cleared the <b>${t}</b> bar.`],
+    max_rounds: ["cap", "Round cap", `<b>${state.maxRounds}</b> rounds without clearing <b>${t}</b>. Best draft: draft_<b>${n}</b>${s ? ` at <b>${s}</b>` : ""}.`],
+    user: ["halt", "Halted", `Stopped early. Using draft_<b>${n}</b>${s ? ` (<b>${s}</b>)` : ""}, the latest complete draft.`],
   }[ev.reason];
-  el.className = `summary ${ev.reason}`;
-  el.innerHTML = `<span>${text}</span>`;
+  el.innerHTML = `<span class="badge b-${kind}">${label}</span><span class="summary-text">${text}</span>`;
   el.hidden = false;
+}
+
+function flashValidated() {
+  const card = $("payload");
+  card.classList.remove("validated");
+  void card.offsetWidth; // restart the animation
+  card.classList.add("validated");
 }
 
 function handleEvent(ev) {
   switch (ev.type) {
+    case "run":
+      state.runId = ev.id;
+      break;
+    case "chat":
+      if (state.chat?.id !== ev.id) {
+        state.chat = { id: ev.id, title: ev.title, runs: [] };
+        history.replaceState(null, "", `#chat=${ev.id}`);
+      }
+      state.runIndex = state.chat.runs.length; // the run being written now
+      renderSessionHead(1);
+      renderPager(true);
+      loadChats();
+      break;
     case "start": {
       addStep(ev.node, ev.index, ev.mode);
-      $("progress").textContent = `round ${ev.index} of max ${state.maxRounds}`;
+      $("progress").textContent = `Round ${pad(ev.index)}/${pad(state.maxRounds)}`;
+      const round = `${ev.index}/${state.maxRounds}`;
       if (ev.node === "generate") {
-        $("result-label").textContent = `Writing draft ${ev.index}…`;
-        setPreview("", { streaming: true });
+        log.draftStart(ev.index, ev.mode);
+        if (!state.replaying) {
+          setBadge("draft", `Drafting ${round}`);
+          setPreview("", { streaming: true });
+          $("payload").classList.remove("scanning");
+          setAgentMode("draft");
+        }
       } else {
-        $("result-label").textContent = `Critiquing draft ${ev.index}…`;
+        log.critiqueStart(ev.index);
+        if (!state.replaying) {
+          setBadge("critique", `Critiquing ${round}`);
+          $("payload").classList.add("scanning");
+          setAgentMode("critique");
+        }
       }
       break;
     }
@@ -517,34 +922,33 @@ function handleEvent(ev) {
       const text = (li.dataset.raw || "") + ev.text;
       setStepText(li, ev.node, text);
       if (ev.node === "generate") setPreview(text.trimStart(), { streaming: true });
+      log.tick();
       break;
     }
-    case "run":
-      state.runId = ev.id;
-      break;
-    case "chat":
-      if (state.chat?.id !== ev.id) {
-        state.chat = { id: ev.id, title: ev.title, runs: [] };
-        history.replaceState(null, "", `#chat=${ev.id}`);
-        $("chat-title").textContent = ev.title;
-      }
-      state.runIndex = state.chat.runs.length;  // the run being written now
-      renderPager(true);
-      loadChats();
-      break;
     case "done":
       finishStep(ev.node, ev.index, ev.content);
-      if (ev.node === "reflect") finishCritique(ev.index, ev);
-      if (ev.node === "generate") setPreview(ev.content);
+      if (ev.node === "reflect") {
+        finishCritique(ev.index, ev);
+        log.critiqueDone(ev.index, ev);
+      } else {
+        log.draftDone(ev.index, ev.content);
+        if (!state.replaying) setPreview(ev.content);
+      }
       break;
     case "end": {
-      const n = state.drafts.length;
       state.finalIndex = ev.final;
-      $("progress").textContent = `done · ${n} draft${n === 1 ? "" : "s"}`;
-      const final = stepEl("generate", ev.final);
-      if (final) final.querySelector(".final-tag").hidden = false;
+      state.outcome = ev;
+      const n = state.drafts.length;
+      $("progress").textContent = `Done · ${pad(n)} draft${n === 1 ? "" : "s"}`;
+      stepEl("generate", ev.final)?.querySelector(".tag-final")?.removeAttribute("hidden");
       showSummary(ev);
       $("copy-trace").disabled = false;
+      log.end(ev);
+      if (!state.replaying) {
+        $("payload").classList.remove("scanning");
+        setAgentMode("idle");
+        if (ev.reason === "passed") { matrix.sweep(); flashValidated(); }
+      }
       break;
     }
     case "error":
@@ -558,9 +962,15 @@ async function generate() {
   if (!state.model) return showError("No model selected. Is Ollama running?");
 
   resetView();
-  setPreview("", { streaming: true });
   $("pipeline").hidden = true;
+  setPreview("", { streaming: true });
+  state.runIndex = state.chat?.runs.length ?? 0; // the run about to be written
   setRunning(true);
+  setBadge("draft", `Drafting 1/${state.maxRounds}`);
+  const settings = { model: state.model, target_score: state.target, max_rounds: state.maxRounds, temperature: Number($("temperature").value) };
+  log.reset();
+  log.init(settings, prompt);
+  setAgentMode("draft");
   state.controller = new AbortController();
 
   try {
@@ -568,14 +978,7 @@ async function generate() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       signal: state.controller.signal,
-      body: JSON.stringify({
-        prompt,
-        model: state.model,
-        max_rounds: state.maxRounds,
-        target_score: state.target,
-        temperature: Number($("temperature").value),
-        chat_id: state.chat?.id ?? null,
-      }),
+      body: JSON.stringify({ prompt, ...settings, chat_id: state.chat?.id ?? null }),
     });
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
@@ -598,53 +1001,66 @@ async function generate() {
       }
     }
   } catch (err) {
-    if (err.name === "AbortError") $("progress").textContent = "cancelled";
-    else showError(err.message);
+    if (err.name === "AbortError") {
+      state.aborted = true;
+      $("progress").textContent = "Aborted";
+      log.note("// ABORTED · stream closed");
+    } else {
+      state.failed = true;
+      showError(err.message);
+      log.error(err.message);
+    }
   } finally {
     setRunning(false);
+    setAgentMode("idle");
+    $("payload").classList.remove("scanning");
     document.querySelectorAll(".step.running").forEach((s) => {
       s.classList.remove("running");
-      const live = s.querySelector(".live");
-      if (live) live.textContent = "stopped";
+      const live = s.querySelector(".h-live");
+      if (live) live.textContent = "Stopped";
     });
     $("copy-trace").disabled = !$("timeline").children.length;
     if (state.drafts.length) selectDraft(state.finalIndex ?? state.drafts.length);
     else {
       setPreview("");
-      $("result-label").textContent = "Tweet";
       if (!$("timeline").children.length) $("pipeline").hidden = false;
+      renderOutcomeBadge();
     }
     syncChat();
   }
 }
 
-/* ---------------- Chats ---------------- */
-
+/* ═════════════════ Chats (recent runs) ═════════════════ */
 function resetView() {
   stopEditing();
   showError("");
-  state.drafts = [];
-  state.scores = {};
-  state.selected = null;
-  state.finalIndex = null;
-  state.runId = null;
+  Object.assign(state, { drafts: [], scores: {}, selected: null, finalIndex: null, outcome: null, failed: false, aborted: false, runId: null });
   $("summary").hidden = true;
+  $("summary").innerHTML = "";
   $("copy-trace").disabled = true;
   $("timeline").innerHTML = "";
-  $("result-source").hidden = true;
-  $("result-label").textContent = "Tweet";
   $("progress").textContent = "";
   $("pipeline").hidden = false;
+  $("payload").classList.remove("scanning", "validated");
+  setBadge("idle", "Standby // awaiting payload");
   setPreview("");
 }
 
-function timeAgo(seconds) {
-  const d = Date.now() / 1000 - seconds;
-  if (d < 60) return "just now";
-  if (d < 3600) return `${Math.floor(d / 60)}m ago`;
-  if (d < 86400) return `${Math.floor(d / 3600)}h ago`;
-  if (d < 7 * 86400) return `${Math.floor(d / 86400)}d ago`;
-  return new Date(seconds * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+function renderSessionHead(pendingRuns = 0) {
+  const c = state.chat;
+  $("chat-title").textContent = c ? c.title : "New tweet.";
+  const runs = c ? c.runs.length + pendingRuns : 0;
+  $("session-kicker").textContent = c
+    ? `// SESSION ${c.id.slice(0, 6).toUpperCase()} · ${pad(runs)} RUN${runs === 1 ? "" : "S"}`
+    : "// NEW SESSION";
+}
+
+function stamp(seconds) {
+  const d = new Date(seconds * 1000);
+  const today = d.toDateString() === new Date().toDateString();
+  return today
+    ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false })
+    : d.toLocaleDateString([], { month: "short", day: "2-digit" }).toUpperCase();
 }
 
 async function api(path, options) {
@@ -657,23 +1073,28 @@ async function api(path, options) {
 async function loadChats() {
   let chats = [];
   try { chats = (await api("/api/chats")).chats; } catch { return; }
+  $("recent-count").textContent = `[${chats.length}]`;
+  $("rail-count").textContent = pad(chats.length);
+  $("chats-empty").hidden = chats.length > 0;
   const list = $("chat-list");
   list.innerHTML = "";
-  $("chats-empty").hidden = chats.length > 0;
   for (const c of chats) {
     const li = document.createElement("li");
-    li.className = "chat-item" + (c.id === state.chat?.id ? " active" : "");
-    li.title = c.preview || c.title;
-    const score = c.score != null ? `<span class="${c.score >= state.target ? "pass" : ""}">${fmtScore(c.score)}</span>` : "";
-    const runs = c.runs > 1 ? `<span>${c.runs} runs</span>` : "";
+    li.className = "run-item" + (c.id === state.chat?.id ? " active" : "");
+    // Absolute scale (same as the rubric): each run had its own target, so don't judge it by today's.
+    const tone = c.score >= 9 ? "pass" : c.score <= 6 ? "fail" : "";
+    const score = c.score != null ? `<span class="pill ${tone}">${Number(c.score).toFixed(1)}</span>` : "";
+    const runs = `<span>${pad(c.runs)} RUN${c.runs === 1 ? "" : "S"}</span>`;
     li.innerHTML = `
-      <span class="t">${escapeHtml(c.title)}</span>
-      <span class="sub"><span>${timeAgo(c.updated_at)}</span>${runs}${score}</span>
-      <button type="button" class="icon-btn del" aria-label="Delete chat" title="Delete chat">
-        <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M3 4.5h10M6.5 4.5V3h3v1.5M5 4.5l.6 8.5h4.8l.6-8.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <button type="button" class="run-open" title="${escapeHtml(c.preview || c.title)}">
+        <span class="run-title">${escapeHtml(c.title)}</span>
+        <span class="run-meta"><span>${stamp(c.updated_at)}</span>${runs}${score}</span>
+      </button>
+      <button type="button" class="run-del" aria-label="Delete run" title="Delete">
+        <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M3 4.5h10M6.5 4.5V3h3v1.5M5 4.5l.6 8.5h4.8l.6-8.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="square"/></svg>
       </button>`;
-    li.onclick = () => openChat(c.id);
-    li.querySelector(".del").onclick = (e) => { e.stopPropagation(); deleteChat(c); };
+    li.querySelector(".run-open").onclick = () => openChat(c.id);
+    li.querySelector(".run-del").onclick = (e) => { e.stopPropagation(); deleteChat(c); };
     list.append(li);
   }
 }
@@ -684,10 +1105,14 @@ function newChat() {
   state.runIndex = 0;
   history.replaceState(null, "", location.pathname);
   resetView();
-  $("chat-title").textContent = "New tweet";
   $("prompt").value = "";
+  onPromptInput();
+  renderSessionHead();
   renderPager();
+  log.standby();
   loadChats();
+  if (narrow()) closeOverlays();
+  $("stage").scrollTo({ top: 0 });
   $("prompt").focus();
 }
 
@@ -696,12 +1121,13 @@ async function openChat(id) {
   try {
     state.chat = await api(`/api/chats/${id}`);
   } catch {
-    return newChat();  // deleted or unknown: start fresh
+    return newChat(); // deleted or unknown: start fresh
   }
   history.replaceState(null, "", `#chat=${id}`);
-  $("chat-title").textContent = state.chat.title;
+  renderSessionHead();
   showRun(state.chat.runs.length - 1);
   loadChats();
+  if (narrow()) closeOverlays();
 }
 
 async function deleteChat(chat) {
@@ -711,34 +1137,37 @@ async function deleteChat(chat) {
   else loadChats();
 }
 
-// After a run, pull the saved chat so the pager and sidebar match what's stored.
+// After a run, pull the saved chat so the pager, header and rail match what's stored.
 async function syncChat() {
   if (!state.chat) return;
   try { state.chat = await api(`/api/chats/${state.chat.id}`); } catch { return; }
   state.runIndex = state.chat.runs.length - 1;
+  renderSessionHead();
   renderPager();
   loadChats();
 }
 
 function renderPager(pending = false) {
   const runs = state.chat?.runs.length ?? 0;
-  const total = runs + (pending ? 1 : 0);
+  const total = runs + (pending && state.running ? 1 : 0);
   $("run-pager").hidden = total < 1;
-  $("run-label").textContent = total ? `run ${state.runIndex + 1} of ${total}` : "";
-  $("run-prev").disabled = pending || state.runIndex <= 0;
-  $("run-next").disabled = pending || state.runIndex >= runs - 1;
+  $("run-label").textContent = total ? `RUN ${pad(state.runIndex + 1)}/${pad(total)}` : "";
+  $("run-prev").disabled = state.running || state.runIndex <= 0;
+  $("run-next").disabled = state.running || state.runIndex >= runs - 1;
 }
 
-// Rebuild a saved run on screen by replaying its stored steps through the live event handler.
+// Rebuild a saved run by replaying its stored steps through the live event handler.
 function showRun(i) {
   const run = state.chat?.runs[i];
   resetView();
   state.runIndex = Math.max(0, i);
   renderPager();
-  if (!run) return;
+  log.reset();
+  if (!run) { log.standby(); return; }
 
   const s = run.settings;
   $("prompt").value = run.prompt;
+  onPromptInput();
   state.target = s.target_score;
   state.maxRounds = s.max_rounds;
   $("temperature").value = s.temperature;
@@ -748,45 +1177,83 @@ function showRun(i) {
 
   state.replaying = true;
   try {
+    log.init(s, run.prompt, run.created_at, `run ${pad(i + 1)}/${pad(state.chat.runs.length)}`);
     for (const step of run.steps) {
       handleEvent({ type: "start", node: step.node, index: step.index, mode: step.mode });
       handleEvent({ type: "done", ...step });
     }
     if (run.outcome) handleEvent({ type: "end", ...run.outcome });
-    else if (run.steps.length) $("progress").textContent = run.status === "error" ? "failed" : "stopped";
+    else if (run.steps.length) {
+      state.failed = run.status === "error";
+      $("progress").textContent = state.failed ? "Failed" : "Stopped";
+      log.note(state.failed ? "// RUN FAILED" : "// RUN STOPPED before completion");
+    }
   } finally {
     state.replaying = false;
   }
   $("copy-trace").disabled = !run.steps.length;
   if (state.drafts.length) selectDraft(state.finalIndex ?? state.drafts.length);
-  else { setPreview(""); $("result-label").textContent = "Tweet"; $("pipeline").hidden = run.steps.length > 0; }
-  document.querySelector(".workspace").scrollTop = 0;
+  else { setPreview(""); $("pipeline").hidden = run.steps.length > 0; renderOutcomeBadge(); }
+  $("stage").scrollTo({ top: 0 });
 }
 
 $("new-chat").onclick = newChat;
 $("run-prev").onclick = () => showRun(state.runIndex - 1);
 $("run-next").onclick = () => showRun(state.runIndex + 1);
-$("toggle-chats").onclick = () => {
-  if (window.innerWidth > 1180) {
-    document.body.classList.toggle("chats-hidden");
-    localStorage.setItem("chatsHidden", document.body.classList.contains("chats-hidden") ? "1" : "");
-  } else {
-    document.body.classList.toggle("chats-shown");
-  }
-};
-if (localStorage.getItem("chatsHidden")) document.body.classList.add("chats-hidden");
 
+/* ═════════════════ Panels ═════════════════ */
+function setPanel(name, open, persist = true) {
+  document.body.classList.toggle(`${name}-open`, open);
+  $(name === "rail" ? "tab-recent" : "tab-console").setAttribute("aria-pressed", String(open));
+  if (persist && !narrow()) localStorage.setItem(`${name}Open`, open ? "1" : "0");
+}
+
+function closeOverlays() {
+  setPanel("rail", false, false);
+  setPanel("console", false, false);
+}
+
+function initPanels() {
+  const pref = (key, fallback) => {
+    const v = localStorage.getItem(key);
+    return v === null ? fallback : v === "1";
+  };
+  setPanel("rail", !narrow() && pref("railOpen", window.innerWidth >= 1200), false);
+  setPanel("console", !narrow() && pref("consoleOpen", window.innerWidth >= 1280), false);
+
+  const toggle = (name, other) => {
+    const open = !document.body.classList.contains(`${name}-open`);
+    if (open && narrow()) setPanel(other, false, false);
+    setPanel(name, open);
+  };
+  $("tab-recent").onclick = () => toggle("rail", "console");
+  $("tab-console").onclick = () => toggle("console", "rail");
+  $("tab-workspace").onclick = () => {
+    if (narrow()) closeOverlays();
+    $("stage").scrollTo({ top: 0, behavior: "smooth" });
+  };
+  $("stage").addEventListener("mousedown", () => { if (narrow()) closeOverlays(); });
+}
+
+/* ═════════════════ Keys & boot ═════════════════ */
 $("generate").onclick = () => (state.running ? finishNow() : generate());
+
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); generate(); }
-  else if (e.key === "Escape" && state.running && !picker.open) finishNow();
+  if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+    e.preventDefault();
+    if (!state.running) generate();
+  } else if (e.key === "Escape" && !picker.open) {
+    if (state.running) finishNow();
+    else if (narrow()) closeOverlays();
+  }
 });
 
 async function init() {
-  initExamples();
-  initLoopControls();
-  initTemperature();
+  initControls();
+  initPanels();
   picker.init();
+  log.standby();
+  setAgentMode("idle");
   await loadModels();
   const id = new URLSearchParams(location.hash.slice(1)).get("chat");
   if (id) await openChat(id);

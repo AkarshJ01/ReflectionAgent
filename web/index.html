@@ -4,70 +4,115 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Reflection Agent</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='-1.5 -1.5 10 10' shape-rendering='crispEdges'%3E%3Crect x='-1.5' y='-1.5' width='10' height='10' fill='%23070b0e'/%3E%3Cpath fill='%236ef2a5' d='M0 0h5v1H0zM0 1h1v5H0zM0 6h7v1H0zM6 2h1v5H6zM2 2h3v3H2z'/%3E%3C/svg%3E" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@300;400&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
-<body>
-  <header class="bar">
-    <div class="bar-left">
-      <button type="button" class="icon-btn" id="toggle-chats" title="Toggle chats" aria-label="Toggle chats">
-        <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M6 3v10" stroke="currentColor" stroke-width="1.3"/></svg>
-      </button>
-      <svg class="mark" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-        <path d="M20 12a8 8 0 1 1-2.34-5.66" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
-        <path d="M20 4v4.5h-4.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-      </svg>
-      <span class="app-name">Reflection Agent</span>
-    </div>
-    <div class="bar-right">
-      <span id="ollama-status" class="status"><i></i><span>Connecting</span></span>
+<body data-agent="idle">
+  <!-- Atmosphere: living pixel skyline, slat texture, and a veil that keeps the work area calm -->
+  <canvas id="matrix" aria-hidden="true"></canvas>
+  <div class="slats" aria-hidden="true"></div>
+  <div class="veil" aria-hidden="true"></div>
+
+  <header class="topbar">
+    <nav class="tabs" aria-label="Primary">
+      <span class="mark" aria-hidden="true">
+        <svg viewBox="0 0 7 7" width="14" height="14" shape-rendering="crispEdges"><path fill="currentColor" d="M0 0h5v1H0zM0 1h1v5H0zM0 6h7v1H0zM6 2h1v5H6zM2 2h3v3H2z"/></svg>
+      </span>
+      <button type="button" class="tab active" id="tab-workspace" aria-current="page">Workspace</button>
+      <button type="button" class="tab tab-toggle" id="tab-recent" aria-pressed="false" aria-controls="rail"><span class="t-long">Recent runs</span><span class="t-short">Runs</span> <span class="tab-count" id="recent-count">[0]</span></button>
+      <button type="button" class="tab tab-action" id="new-chat">+ <span class="t-long">New tweet</span><span class="t-short">New</span></button>
+    </nav>
+    <div class="topbar-right">
+      <span class="link-status" id="ollama-status"><i></i><span>OLLAMA // LINKING</span></span>
       <div class="picker" id="picker">
         <button type="button" class="picker-trigger" id="picker-trigger" aria-haspopup="listbox" aria-expanded="false" disabled>
-          <span class="picker-value mono" id="picker-value">Loading models</span>
-          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span class="picker-value" id="picker-value">loading models</span>
+          <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square"/></svg>
         </button>
         <ul class="picker-menu" id="picker-menu" role="listbox" tabindex="-1" hidden></ul>
       </div>
+      <button type="button" class="tab tab-toggle" id="tab-console" aria-pressed="false" aria-controls="console"><span class="t-long">Console.log</span><span class="t-short">Log</span></button>
     </div>
   </header>
 
   <div class="shell">
-    <!-- ───────── Chats ───────── -->
-    <nav class="chats" id="chats" aria-label="Chats">
-      <button type="button" class="new-chat" id="new-chat">
-        <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
-        New tweet
-      </button>
-      <div class="chats-label">Recent</div>
-      <ul class="chat-list" id="chat-list"></ul>
-      <p class="chats-empty" id="chats-empty" hidden>Your chats will show up here.</p>
-    </nav>
+    <!-- ───────── Recent runs ───────── -->
+    <aside class="rail" id="rail" aria-label="Recent runs">
+      <div class="panel-head">
+        <span>// RECENT RUNS</span>
+        <span class="panel-count" id="rail-count">00</span>
+      </div>
+      <ul class="rail-list" id="chat-list"></ul>
+      <p class="rail-empty" id="chats-empty" hidden>No runs logged yet.<br />Generated tweets land here.</p>
+    </aside>
 
+    <!-- ───────── Main stage ───────── -->
+    <main class="stage" id="stage">
+      <div class="stage-inner">
+        <header class="stage-head">
+          <span class="kicker" id="session-kicker">// NEW SESSION</span>
+          <h1 class="display" id="chat-title">New tweet.</h1>
+        </header>
 
-    <!-- ───────── Center: tweet + trace ───────── -->
-    <main class="workspace">
-      <div class="workspace-inner">
-        <div class="chat-head">
-          <h1 id="chat-title">New tweet</h1>
-          <div class="run-pager" id="run-pager" hidden>
-            <button type="button" class="icon-btn" id="run-prev" aria-label="Previous run">
-              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M10 4L6 8l4 4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-            </button>
-            <span class="mono" id="run-label"></span>
-            <button type="button" class="icon-btn" id="run-next" aria-label="Next run">
-              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M6 4l4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <section class="composer hud" aria-label="Prompt">
+          <div class="hud-row">
+            <label class="label" for="prompt">// TARGET PROMPT</label>
+            <span class="label dim" id="prompt-count">0 / 4000</span>
+          </div>
+          <textarea id="prompt" maxlength="4000" placeholder="What should the tweet be about? Topic, angle, tone…"></textarea>
+          <div class="chips" id="examples"></div>
+
+          <div class="controls">
+            <div class="ctl">
+              <span class="ctl-label">TARGET SCORE</span>
+              <div class="pills" id="target" role="radiogroup" aria-label="Target score">
+                <button type="button" role="radio" data-v="7">7+</button>
+                <button type="button" role="radio" data-v="8">8+</button>
+                <button type="button" role="radio" data-v="9">9+</button>
+                <button type="button" role="radio" data-v="10">10</button>
+              </div>
+            </div>
+            <div class="ctl">
+              <span class="ctl-label">MAX ROUNDS</span>
+              <div class="pills" id="rounds" role="radiogroup" aria-label="Max rounds">
+                <button type="button" role="radio" data-v="2">2</button>
+                <button type="button" role="radio" data-v="3">3</button>
+                <button type="button" role="radio" data-v="4">4</button>
+                <button type="button" role="radio" data-v="5">5</button>
+                <button type="button" role="radio" data-v="6">6</button>
+              </div>
+            </div>
+            <div class="ctl ctl-grow">
+              <span class="ctl-label"><label for="temperature">CREATIVITY</label><span class="val" id="temp-val">0.7</span></span>
+              <div class="range-wrap"><input id="temperature" class="range" type="range" min="0" max="1.2" step="0.1" value="0.7" /></div>
+            </div>
+          </div>
+
+          <div class="composer-foot">
+            <p class="hint" id="loop-hint"></p>
+            <button id="generate" class="cta" type="button" disabled>
+              <span class="cta-cap" aria-hidden="true">
+                <svg class="i-play" viewBox="0 0 16 16" width="14" height="14"><path d="M5 3.5v9l7-4.5z" fill="currentColor"/></svg>
+                <svg class="i-stop" viewBox="0 0 16 16" width="12" height="12"><rect x="3" y="3" width="10" height="10" fill="currentColor"/></svg>
+              </span>
+              <span class="cta-body"><span id="generate-label">Generate tweet</span><kbd id="generate-kbd">⌘↵</kbd></span>
             </button>
           </div>
-        </div>
+          <p id="error" class="error" hidden></p>
+        </section>
 
-        <section class="stage">
-          <div class="section-head">
-            <h2 id="result-label">Tweet</h2>
-            <span class="tag mono" id="result-source" hidden></span>
+        <section class="payload hud" id="payload" aria-label="Tweet">
+          <div class="payload-strip">
+            <span class="badge b-idle" id="status-badge">Standby // awaiting payload</span>
+            <div class="pager" id="run-pager" hidden>
+              <button type="button" id="run-prev" aria-label="Previous run">‹</button>
+              <span id="run-label"></span>
+              <button type="button" id="run-next" aria-label="Next run">›</button>
+            </div>
           </div>
-
           <article class="post">
             <div class="avatar" aria-hidden="true">Y</div>
             <div class="post-main">
@@ -75,11 +120,11 @@
               <div class="post-text is-empty" id="tweet-text">Your finished tweet will appear here.</div>
               <div class="post-foot">
                 <div class="counter" id="counter" title="Characters (280 max)">
-                  <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true">
-                    <circle cx="10" cy="10" r="8" class="ring-bg" />
-                    <circle cx="10" cy="10" r="8" class="ring" id="ring" />
+                  <svg viewBox="0 0 22 22" width="22" height="22" aria-hidden="true">
+                    <circle cx="11" cy="11" r="9" class="ring-bg" />
+                    <circle cx="11" cy="11" r="9" class="ring" id="ring" />
                   </svg>
-                  <span class="mono"><span id="count">0</span><span class="of"> / 280</span></span>
+                  <span><span id="count">0</span><span class="of"> / 280</span></span>
                 </div>
                 <div class="post-actions">
                   <button class="btn-ghost" id="edit" type="button" disabled>Edit</button>
@@ -91,24 +136,43 @@
           </article>
         </section>
 
-        <section class="trace">
-          <div class="section-head">
-            <h2>Reflection trace</h2>
-            <div class="head-right">
-              <span class="meta mono" id="progress"></span>
-              <button class="btn-ghost sm" id="copy-trace" type="button" disabled>Copy trace</button>
-            </div>
+        <section class="trace" aria-label="Reflection trace">
+          <div class="section-row">
+            <span class="label">// REFLECTION TRACE</span>
+            <span class="label dim" id="progress"></span>
           </div>
 
-          <div class="pipeline" id="pipeline">
-            <div class="pipeline-row">
-              <div class="pnode"><span class="mono">01</span><strong>Draft</strong><small>Writes a first pass from your prompt</small></div>
-              <span class="parrow" aria-hidden="true"></span>
-              <div class="pnode critique"><span class="mono">02</span><strong>Critique</strong><small>Grades hook, specificity, logic and voice</small></div>
-              <span class="parrow" aria-hidden="true"></span>
-              <div class="pnode"><span class="mono">03</span><strong>Revise</strong><small>Rewrites until the score clears the bar</small></div>
-            </div>
-            <p class="pipeline-note" id="pipeline-note"></p>
+          <div class="schematic" id="pipeline">
+            <svg viewBox="0 0 680 146" role="img" aria-label="Draft, critique and revise loop">
+              <g>
+                <rect class="s-node" x="0.5" y="0.5" width="180" height="74" rx="3" />
+                <text class="s-idx" x="14" y="22">01</text>
+                <text class="s-name" x="14" y="44">DRAFT</text>
+                <text class="s-sub" x="14" y="61">first pass from prompt</text>
+              </g>
+              <g transform="translate(250 0)">
+                <rect class="s-node crit" x="0.5" y="0.5" width="180" height="74" rx="3" />
+                <text class="s-idx" x="14" y="22">02</text>
+                <text class="s-name" x="14" y="44">CRITIQUE</text>
+                <text class="s-sub" x="14" y="61">rubric · caps · score</text>
+              </g>
+              <g transform="translate(499 0)">
+                <rect class="s-node" x="0.5" y="0.5" width="180" height="74" rx="3" />
+                <text class="s-idx" x="14" y="22">03</text>
+                <text class="s-name" x="14" y="44">REVISE</text>
+                <text class="s-sub" x="14" y="61">refine or new angle</text>
+              </g>
+              <path class="s-wire" d="M181 37.5 H249" />
+              <path class="s-arrow" d="M243 33.5 L249 37.5 L243 41.5" />
+              <path class="s-wire" d="M431 37.5 H498" />
+              <path class="s-arrow" d="M492 33.5 L498 37.5 L492 41.5" />
+              <path class="s-wire loop" d="M589.5 75 V110.5 H340.5 V77" />
+              <path class="s-arrow" d="M336.5 83 L340.5 77 L344.5 83" />
+              <rect class="s-dot" x="178" y="35.5" width="4" height="4" />
+              <rect class="s-dot" x="429" y="35.5" width="4" height="4" />
+              <rect class="s-dot" x="587.5" y="108.5" width="4" height="4" />
+              <text class="s-loop" id="schematic-loop" x="465" y="136" text-anchor="middle"></text>
+            </svg>
           </div>
 
           <ol class="timeline" id="timeline"></ol>
@@ -117,60 +181,13 @@
       </div>
     </main>
 
-    <!-- ───────── Right: prompt + settings ───────── -->
-    <aside class="composer">
-      <div class="composer-scroll">
-        <section class="group">
-          <label class="label" for="prompt">Prompt</label>
-          <textarea id="prompt" maxlength="4000" placeholder="What should the tweet be about? Topic, angle, tone…"></textarea>
-          <div class="chips" id="examples"></div>
-        </section>
-
-        <section class="group">
-          <div class="label-row">
-            <span class="label">Stop when critic scores</span>
-            <span class="meta mono" id="target-hint"></span>
-          </div>
-          <div class="segmented cols-4" id="target" role="radiogroup" aria-label="Target score">
-            <button type="button" role="radio" data-v="7">7+</button>
-            <button type="button" role="radio" data-v="8">8+</button>
-            <button type="button" role="radio" data-v="9">9+</button>
-            <button type="button" role="radio" data-v="10">10</button>
-          </div>
-        </section>
-
-        <section class="group">
-          <div class="label-row">
-            <span class="label">Max rounds</span>
-            <span class="meta mono" id="rounds-hint"></span>
-          </div>
-          <div class="segmented" id="rounds" role="radiogroup" aria-label="Max rounds">
-            <button type="button" role="radio" data-v="2">2</button>
-            <button type="button" role="radio" data-v="3">3</button>
-            <button type="button" role="radio" data-v="4">4</button>
-            <button type="button" role="radio" data-v="5">5</button>
-            <button type="button" role="radio" data-v="6">6</button>
-          </div>
-        </section>
-
-        <section class="group">
-          <div class="label-row">
-            <label class="label" for="temperature">Creativity</label>
-            <span class="meta mono" id="temp-val">0.7</span>
-          </div>
-          <input id="temperature" class="range" type="range" min="0" max="1.2" step="0.1" value="0.7" />
-          <div class="range-scale"><span>Precise</span><span>Wild</span></div>
-        </section>
-
-        <p id="error" class="error" hidden></p>
+    <!-- ───────── Console ───────── -->
+    <aside class="console" id="console" aria-label="Console log">
+      <div class="panel-head">
+        <span class="console-state" id="console-state"><i></i><span>IDLE</span></span>
+        <button class="mini-btn" id="copy-trace" type="button" disabled>Copy trace</button>
       </div>
-
-      <div class="composer-actions">
-        <button id="generate" class="btn-primary" type="button">
-          <span id="generate-label">Generate tweet</span>
-          <kbd id="generate-kbd">⌘↵</kbd>
-        </button>
-      </div>
+      <ol class="log" id="log"></ol>
     </aside>
   </div>
 
